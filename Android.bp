@@ -5904,7 +5904,7 @@ cc_prebuilt_library_shared {
 	},
 	target: {
 		android_arm64: {
-			srcs: ["proprietary/vendor/lib64/libqdp.so"],
+			srcs: [":land_v053_ims_qdp"],
 		},
 	},
 	compile_multilib: "64",
@@ -5938,7 +5938,7 @@ cc_prebuilt_library_shared {
 	},
 	target: {
 		android_arm64: {
-			srcs: ["proprietary/vendor/lib64/libril-qc-hal-qmi.so"],
+			srcs: [":land_v053_ims_ril"],
 		},
 	},
 	compile_multilib: "64",
@@ -7362,3 +7362,38 @@ cc_prebuilt_binary {
 	soc_specific: true,
 }
 
+
+// land/4.19: build-time V053 IMS compatibility; no added runtime module.
+python_binary_host {
+    name: "land_v053_ims_blob_patch",
+    main: "land-ims/patch.py",
+    srcs: ["land-ims/patch.py"],
+}
+
+genrule {
+    name: "land_v053_ims_qdp",
+    tools: ["land_v053_ims_blob_patch"],
+    tool_files: ["land-ims/qdp.hex"],
+    srcs: [
+        "proprietary/vendor/lib64/libqdp.so",
+        "proprietary/vendor/lib64/libril-qc-hal-qmi.so",
+        "proprietary/vendor/lib64/libqmiservices.so",
+        "proprietary/vendor/lib64/libqmi_cci.so",
+    ],
+    out: ["libqdp.so"],
+    cmd: "$(location land_v053_ims_blob_patch) --one qdp $(location land-ims/qdp.hex) $(location proprietary/vendor/lib64/libqdp.so) $(location proprietary/vendor/lib64/libril-qc-hal-qmi.so) $(location proprietary/vendor/lib64/libqmiservices.so) $(location proprietary/vendor/lib64/libqmi_cci.so) $(out)",
+}
+
+genrule {
+    name: "land_v053_ims_ril",
+    tools: ["land_v053_ims_blob_patch"],
+    tool_files: ["land-ims/ril.hex"],
+    srcs: [
+        "proprietary/vendor/lib64/libqdp.so",
+        "proprietary/vendor/lib64/libril-qc-hal-qmi.so",
+        "proprietary/vendor/lib64/libqmiservices.so",
+        "proprietary/vendor/lib64/libqmi_cci.so",
+    ],
+    out: ["libril-qc-hal-qmi.so"],
+    cmd: "$(location land_v053_ims_blob_patch) --one ril $(location land-ims/ril.hex) $(location proprietary/vendor/lib64/libqdp.so) $(location proprietary/vendor/lib64/libril-qc-hal-qmi.so) $(location proprietary/vendor/lib64/libqmiservices.so) $(location proprietary/vendor/lib64/libqmi_cci.so) $(out)",
+}
