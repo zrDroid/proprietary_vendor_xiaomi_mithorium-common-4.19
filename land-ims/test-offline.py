@@ -33,6 +33,8 @@ class VM:
   u.reg_write(UC_ARM64_REG_TPIDR_EL0,H+0x5000)
   u.mem_write(H+0x5028,p64(0xfeed1234))
   self.pid=77;self.scope=1;self.events=[];self.files={};self.spent=False
+  self.u.mem_write(D+0x2c090,p32(0)+p32(1)+p64(0xface))
+  self.now=1000;self.msec_per_qmi=1;self.bind_rc=0;self.force_scope=None;self.timeouts=[]
   self.deadline=False;self.firmware=True;self.fsync=True;self.apn3="ims";self.failread=False;self.create_error=0
   self.profiles={1:(b"",0),2:(b"internet",0)};self.calls=[];self.ret=None
   self.pco_values={};self.race=False;self.post_rejection_scan_fails=False
@@ -71,10 +73,16 @@ class VM:
   return 0
  def prop(self,a):
   key=self.readstr(a[0])
-  v=b"LOADED,ABSENT" if key==b"gsm.sim.state" else b"MPSS-1.87716.2.103688.2-V053" if self.firmware else b"MPSS-V052"
+  v=b"LOADED,ABSENT" if key==b"gsm.sim.state" else b"MPSS-1.87716.2.103688.2-V053" if self.firmware else b"" if self.firmware is None else b"MPSS-V052"
   self.u.mem_write(a[1],v+b"\0");return len(v)
  def interrupt(self,u,n,_):
   a,b,c,d=self.args()[:4]; nr=u.reg_read(UC_ARM64_REG_X8)
+  if nr==113:
+   u.mem_write(b,p64(self.now//1000)+p64((self.now%1000)*1000000))
+   return self.rv(0)
+  if nr==98:
+   assert b==129 and c==1  # uncontended wake
+   return self.rv(0)
   if nr==56:
    path=self.readstr(b)
    if path.endswith(b".claim"):
@@ -93,9 +101,17 @@ class VM:
   raise AssertionError(("unknown syscall",nr,n))
  def qmi(self,a):
   h,m,req,reqn,resp,respn,timeout=a[:7]
-  assert h==0xface and timeout==10000
+  assert h==0xface and 0<timeout<=10000
+  self.timeouts.append(timeout)
+  self.now+=self.msec_per_qmi
   self.calls.append(m)
   u=self.u
+  if m==0xaf:
+   assert reqn==4 and respn==8 and timeout==10000
+   sub=struct.unpack("<I",u.mem_read(req,4))[0]
+   if self.bind_rc:return self.bind_rc
+   self.scope=sub if self.force_scope is None else self.force_scope
+   return 0
   if m==0xb0:
    assert reqn==0 and respn==16
    u.mem_write(resp+8,b"\1");u.mem_write(resp+12,p32(self.scope));return 0
@@ -151,6 +167,8 @@ class VM:
   if pc==SENTINEL or a in (0x2059c,0x20868):
    self.ret=u.reg_read(UC_ARM64_REG_X24) if a==0x20868 else 0
    u.emu_stop()
+  elif a==0x25bd0:
+   u.reg_write(UC_ARM64_REG_PC,D+0x24b7c) # pinned BIND PLT -> native function
   elif a in self.callbacks:
    self.rv(self.callbacks[a](self.args()))
    u.reg_write(UC_ARM64_REG_PC,u.reg_read(UC_ARM64_REG_X30))
@@ -170,7 +188,57 @@ class VM:
   if self.ret is None:raise AssertionError(f"unhandled PC {u.reg_read(UC_ARM64_REG_PC)-D:#x} calls={self.calls}")
   return self.ret
 
+ def bind(self,sub):
+  self.u.reg_write(UC_ARM64_REG_SP,S+0x30000)
+  self.u.reg_write(UC_ARM64_REG_X30,SENTINEL)
+  self.u.reg_write(UC_ARM64_REG_X0,sub)
+  try:self.u.emu_start(D+0x2341c,SENTINEL+4,count=400000)
+  except Exception as e:raise AssertionError((hex(self.u.reg_read(UC_ARM64_REG_PC)),hex(self.u.reg_read(UC_ARM64_REG_X30)-D),self.calls)) from e
+  return self.u.reg_read(UC_ARM64_REG_X0)&0xffffffff
+
 class Test(unittest.TestCase):
+ def test_bind_secondary_repairs_before_android_and_leaves_valid_profile(self):
+  v=VM();v.firmware=None
+  v.profiles[3]=(b"ims",1);v.pco_values[3]=0
+  self.assertEqual(v.bind(2),1)
+  self.assertEqual(v.pco_values[3],1)
+  self.assertEqual(v.scope,2)
+  self.assertEqual(v.calls.count(0x28),1)
+  self.assertNotIn(0x27,v.calls)
+  self.assertTrue(all(x<=200 for x in v.timeouts[1:]))
+  v.firmware=True
+  self.assertEqual(v.run(),2)
+  self.assertEqual(v.calls.count(0x28),1)
+ def test_early_absent_or_ambiguous_never_creates(self):
+  for duplicate in (False,True):
+   v=VM()
+   if duplicate:
+    v.profiles.update({3:(b"ims",1),4:(b"ims",1)})
+    v.pco_values[3]=v.pco_values[4]=0
+   self.assertEqual(v.bind(1),1)
+   self.assertNotIn(0x27,v.calls)
+   self.assertNotIn(0x28,v.calls)
+ def test_bind_failure_and_wrong_readback_are_fail_closed(self):
+  v=VM();v.bind_rc=-2
+  self.assertEqual(v.bind(2),0)
+  self.assertEqual(v.calls,[0xaf])
+  self.assertEqual(v.run(),3)
+  v=VM();v.force_scope=1;v.profiles[3]=(b"ims",1);v.pco_values[3]=0
+  self.assertEqual(v.bind(2),1)
+  self.assertEqual(v.calls,[0xaf,0xb0])
+  self.assertEqual(v.run(),3)
+  self.assertEqual(v.pco_values[3],0)
+ def test_early_budget_expires_without_changing_native_result(self):
+  v=VM();v.msec_per_qmi=110
+  self.assertEqual(v.bind(1),1)
+  self.assertNotIn(0x2b,v.calls)
+  self.assertNotIn(0x28,v.calls)
+ def test_secondary_create_still_only_through_android_request(self):
+  v=VM()
+  self.assertEqual(v.bind(2),1)
+  self.assertNotIn(0x27,v.calls)
+  self.assertEqual(v.run(),2)
+  self.assertEqual(v.calls.count(0x27),1)
  def test_create_and_keep(self):
   v=VM();self.assertEqual(v.run(),2);self.assertEqual(v.calls.count(0x27),1)
   self.assertEqual(v.run(),2);self.assertEqual(v.calls.count(0x27),1);self.assertFalse(v.spent)

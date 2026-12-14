@@ -55,3 +55,52 @@ create_gate:
     sub x0,x0,#0x2d,lsl #12
     sub x0,x0,#0x300
     b typed
+
+.macro load_base
+    adr x0,qdp_gate
+    sub x0,x0,#0x2d,lsl #12
+    sub x0,x0,#0x300
+.endm
+
+/* Re-enter each original function past the verified first instruction. */
+.global original_bind
+original_bind:
+    stp x29,x30,[sp,#-0x30]!
+    b bind_cont
+.global original_init
+original_init:
+    stp x29,x30,[sp,#-0x60]!
+    b init_cont
+.global original_deinit
+original_deinit:
+    stp x29,x30,[sp,#-0x30]!
+    b deinit_cont
+
+.section .entry_bind,"ax"
+.global bind_gate
+bind_gate:
+    mov w1,w0
+    load_base
+    b hooked_bind
+
+.section .entry_init,"ax"
+.global init_gate
+init_gate:
+    mov w3,w2
+    mov w2,w1
+    mov x1,x0
+    load_base
+    b hooked_init
+
+.section .entry_deinit,"ax"
+.global deinit_gate
+deinit_gate:
+    load_base
+    b hooked_deinit
+
+
+.section .entry_sig,"ax"
+.global signal_deinit_gate
+signal_deinit_gate:
+    load_base
+    b hooked_signal_deinit

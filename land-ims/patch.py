@@ -9,7 +9,7 @@ QDP="6853dab303cb3b3be417711544c63ffaf4d8b8396e324539ed531710c3c153ff"
 RIL="18140e4640fe30b283dca61eabcf4ace42dbf6907a461cbbe2e92fc0b601293d"
 IDL="cfd94f0eb2bd3655dd3b84658145a8c7b2237a7a18800f977f6006ca0232cb0a"
 CCI="0d1ac8e3d363e7a717d4923bb92b12f5b22ec5e3a8ee256d2f8183e5536dbe89"
-QBIN="c3e2f909d3b1389aa6fe334729496bee094fc0d92c4f0ff70750459de0ea5d92"
+QBIN="8818f791e604093b71bd8ead89572ffd371f24dbf5e8565348e704577b9ff633"
 RBIN="0fe8beaff7ea2192c1b3269c183880626e9ef5913af5c0c3f2f3e9710132b444"
 PH=struct.Struct("<II6Q")
 def require(test,why):
@@ -39,6 +39,14 @@ def patch_qdp(d,blob):
     require(off==64 and len(h)==10 and h[0][0]==6,"unexpected QDP PHT")
     branch(d,h,0x20598,0x2d300,"e8d34039")
     branch(d,h,0x19460,0x2d394,"88310094",True)
+    branch(d,h,0x2341c,0x2d420,"fd7bbda9")
+    branch(d,h,0x21d14,0x2d440,"fd7bbaa9")
+    branch(d,h,0x23740,0x2d460,"fd7bbda9")
+    branch(d,h,0x245ac,0x2d480,"99050094",True)
+    # 16 bytes of private process-local state in the original zero-fill RW tail.
+    rw=[p for p in h if p[0]==1 and p[1]==6 and p[3]+p[6]==0x2c090]
+    require(len(rw)==1 and rw[0][5]<rw[0][6],"unexpected QDP RW extent")
+    rw[0][6]+=16
     base=0x2d000
     require(all((p[3]+p[6]+4095)&~4095<=base for p in h if p[0]==1),"QDP VA overlap")
     pos=(len(d)+4095)&~4095

@@ -1,81 +1,38 @@
-# land / crDroid 17 / 4.19: stock V053 IMS provisioning
+# land / crDroid 17 / 4.19: repair IMS PCO at native WDS bind
+This branch is the reproducible source for the binary-only vendor change.
+Use the pinned original input blobs from vendor 5f13901866f78f340eda967d4b1a0e6b84d86fb0.
+Run `bash build-payloads.sh` (Zig 0.17.1); the .hex inputs are the exact
+raw .payload section bytes encoded as lowercase hex plus a final newline.
+Run `python3 patch.py STOCK_QDP STOCK_RIL STOCK_IDL STOCK_CCI QDP_OUT RIL_OUT`.
+Only QDP_OUT is new; RIL_OUT must match the installed RIL, SHA-256
+ef092c5b971b6e4d1896b37dc7a16e7d3aa34b19aebbd4f6adc2a5d37e2ce686.
+The QDP output SHA-256 is
+c80f42e8bca47779c764e0becba4ae3284268f86c95d1d0010858bdcc1e00d1f.
 
-Review draft. Not a claim that a clean flash has been validated.
+## Runtime scope
+After the original qdp_set_subscription succeeds, keep its result unchanged.
+For either native primary or secondary WDS binding, query that same handle and
+use the existing typed IMS profile inventory and PCO-only MODIFY. Reject
+incomplete/ambiguous inventories; identify the real 3GPP profile by index,
+APN ims, class 1, IPv4v6 and enabled state. Do not write a correct PCO flag.
+No early CREATE. No physical SIM index, Android SIM-state string, DDS change,
+or forced reattach. A successful native WDS bind establishes routing, not that
+the card is active or that the modem exposes disjoint profile databases.
+Do not assume profile indices differ between subscriptions. Existing CREATE
+reservation remains shared across RIL processes and guards ambiguous writes.
+Keep the same V053-only CREATE checks and R5 optional-field handling. An
+unpublished Android baseband property is not used as a readiness gate for the
+standard existing-profile PCO MODIFY; an explicitly unsupported version skips
+the custom path. The late Android SET_DATA_PROFILE path remains the fallback.
 
-The hardware result is an LTE voice call with audio in both directions,
-also after a complete reboot with neither #44 nor #46. R5 supplied a
-missing persistent 3GPP IMS class-1 profile; the separately authorized
-PCO test confirmed TLV 0x1f changed from 0 to 1. The modem then supplied
-the missing P-CSCF data. Neither IMSS patch is an installation input.
+The early QMI budget is 200 ms; ordinary dedicated provisioning operations
+have bounded QMI budgets. No sleep/poll/retry or Radio-Power gating. A
+process-local lock prevents the paired IMS operations racing a native bind or
+normal deinit; the original signal-handler deinit bypasses the lock and
+invalidates cached routing so it cannot deadlock on an interrupted owner.
+The lock's 16 bytes are in the extended zero-fill RW tail, never the RX segment.
 
-## Build and runtime boundary
-
-The normal Android SET_DATA_PROFILE handler admits a single IMS-only
-APN named `ims` (case-insensitive, IPv4v6 home and roaming as tested). It
-sets the Android IMS profile ID in its temporary QDP params only. This
-constant is a class selector, not a modem profile index. The real incoming
-APN vector, callback, loop continuation, and native AP-assisted stage are
-unchanged. No APN-table changes, carrier exceptions, new daemon, runtime
-mount, GPIO, SELinux, firmware, or modem diagnostics.
-
-The same typed QDP builder as R5 chooses 3GPP under the native WDS handle.
-The rule is limited to the tested primary single-SIM mapping on V053 and
-requires positive GET_BIND confirmation using that handle. Check a
-complete 3GPP profile list and verify the settings before writing.
-An already correct profile is read-only. For a unique, enabled 3GPP
-`ims`/class-1/IPv4v6 match with PCO off (including the IDL default), recheck
-the same index and write only the PCO flag using typed WDS MODIFY
-`0x0028` (identifier and TLV `0x1f`, no other optional fields). The
-pinned 3120-byte MODIFY request uses offsets 0x2a0/0x2a1 (valid/value).
-Verify the flag by GET_SETTINGS, even if the MODIFY reply timed out.
-No DELETE. On incomplete inventory or duplicate/foreign class, fail
-closed. Use the actual modem-assigned index for all readbacks.
-
-For a new profile, preserve the native typed request's credentials and
-PDP. Set class 1 and PCO=1; emit neither roaming-PDP TLV nor the APN type
-mask rejected by V053. Exact IDL bytes: CREATE descriptor `411f809d02`
-(valid/value at 0x29c/0x29d); GET_SETTINGS `411f80a102` (0x2a0/0x2a1).
-The new profile is accepted only after readback confirms PCO=1 as well
-as APN, class, protocol and enabled state. The paired RIL forwards an
-actual QDP failure, not a synthetic success. It does not change IMSS or
-the modern framework's IMS status.
-
-The complete inventory is the regular idempotence check. The empty
-atomic reservation under the existing radio data directory serializes
-CREATE and survives a process exit only when there may be an unobserved
-modem-side result. The owner re-lists **after** acquiring it, so a stale
-pre-reservation snapshot cannot duplicate another caller's successful
-CREATE. The owner removes the reservation before any send if the final
-check fails, after a verified success, or after a completed WDS rejection
-with a complete fresh inventory that still has no IMS profile. A later
-request can then provision normally. A timeout, malformed result, or
-unconfirmed outcome leaves the reservation in place; absence immediately
-after a timeout does not exclude a late commit. If the matching profile
-becomes visible, use or repair it by index without sending another
-CREATE. No automatic retries of ambiguous writes. The real Android
-runtime must verify QCRIL can remove its own reservation. Removing ROM
-patches does not remove a modem profile.
-
-## Reproducibility
-
-These two genrules transform the existing hash-pinned vendor blobs at
-build time. They preserve module names, installation paths, and the
-existing RadioConfig prerequisite. Both require the exact unmodified
-production RIL (not a #44/#46 output), QDP, WDS IDL and QMI CCI. Payload
-source is included; the `.hex` files are raw `.payload` section bytes from
-`build-payloads.sh` (Zig 0.17.1). `regenerate-bp.py` reapplies just the
-two provider references and genrules following extract-utils refresh.
-
-Offline: twelve AArch64 QDP native-builder/WDS tests plus four RIL gate
-tests, pinned input transformation, ELF header inspection, deterministic
-and idempotent Blueprint generation. Emulation is not a modem acceptance
-or a Bionic loader test and does not execute the full APN batch.
-
-Before integration: targeted Soong graph/linker validation; then a true
-first-provisioning test on a separate unprovisioned land/V053. A clean
-Android flash alone may leave the modem profile database intact. Verify
-one CREATE, correct readback and repeat boots with no new writes, a
-separate test with a pre-existing valid profile, real LTE voice in both
-directions, fallback calling, SMS and data. A normal Android cold boot
-after the new CREATE must not rely on ADB, runtime patches or a manual
-restart. Do not clear the modem profile database on the working device.
+The offline AArch64 harness exercises the original binder and profile builder
+with mocked QMI outcomes. Hardware still needs to confirm early repair in
+time for the first attach, primary/secondary routing on land, and successful
+voice/SMS/data. VoLTE before the first attach is not guaranteed by this change.
