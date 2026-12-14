@@ -205,6 +205,7 @@ class Test(unittest.TestCase):
   self.assertEqual(v.scope,2)
   self.assertEqual(v.calls.count(0x28),1)
   self.assertNotIn(0x27,v.calls)
+  self.assertNotIn(0xb0,v.calls)
   self.assertTrue(all(x<=200 for x in v.timeouts[1:]))
   v.firmware=True
   self.assertEqual(v.run(),2)
@@ -223,15 +224,15 @@ class Test(unittest.TestCase):
   self.assertEqual(v.bind(2),0)
   self.assertEqual(v.calls,[0xaf])
   self.assertEqual(v.run(),3)
-  v=VM();v.force_scope=1;v.profiles[3]=(b"ims",1);v.pco_values[3]=0
+  v=VM();v.profiles[3]=(b"ims",1)
   self.assertEqual(v.bind(2),1)
-  self.assertEqual(v.calls,[0xaf,0xb0])
+  v.scope=1;v.pco_values[3]=0  # late path must not use a stale cached binding
   self.assertEqual(v.run(),3)
   self.assertEqual(v.pco_values[3],0)
  def test_early_budget_expires_without_changing_native_result(self):
   v=VM();v.msec_per_qmi=110
   self.assertEqual(v.bind(1),1)
-  self.assertNotIn(0x2b,v.calls)
+  self.assertEqual(v.calls.count(0x2b),1)
   self.assertNotIn(0x28,v.calls)
  def test_secondary_create_still_only_through_android_request(self):
   v=VM()
@@ -239,6 +240,7 @@ class Test(unittest.TestCase):
   self.assertNotIn(0x27,v.calls)
   self.assertEqual(v.run(),2)
   self.assertEqual(v.calls.count(0x27),1)
+  self.assertEqual(v.calls.count(0xb0),1)
  def test_create_and_keep(self):
   v=VM();self.assertEqual(v.run(),2);self.assertEqual(v.calls.count(0x27),1)
   self.assertEqual(v.run(),2);self.assertEqual(v.calls.count(0x27),1);self.assertFalse(v.spent)

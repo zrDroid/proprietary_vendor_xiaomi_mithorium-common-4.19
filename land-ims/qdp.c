@@ -169,7 +169,8 @@ int hooked_bind(uptr b,u32 sub){
   // Early repair is best-effort, existing-profile-only, and never gates RF.
   // Android may not yet publish the baseband property. A typed MODIFY of the
   // standard 3GPP PCO field needs no V053 CREATE quirks in that case.
-  if(firmware(b)>=0&&start(&t,b,s,200)&&confirmed(&t)&&
+  // The successful native BIND already confirms this client/subscription.
+  if(firmware(b)>=0&&start(&t,b,s,200)&&
      inventory(&t,seen,&index)==NEEDS_PCO)
    (void)repair_pco(&t,index);
  }
@@ -195,7 +196,7 @@ static long claim(void) {
  sys(57,dir,0,0,0);
  return -1;
 }
-static int provision(uptr b,void *params){
+static int provision(uptr b,void *params,int version){
  struct session*s=session(b);
  struct tx t;
  u8 seen[256], index=0;
@@ -206,24 +207,26 @@ static int provision(uptr b,void *params){
   case ABSENT:break;
   default:return 3;
  }
- if(firmware(b)!=1)return 3; /* V053-specific CREATE really requires V053. */
+ if(version!=1)return 3; /* V053-specific CREATE really requires V053. */
  u32 created=~0U,pdn=~0U;
  return new_builder(params,&created,&pdn,1,2)==1?2:3;
 }
 int scoped(uptr b,void *params,const u8 **p,u32 selector,u32 cls){
  if(selector!=0x4c41)return 0;
  if(cls!=1||!p||!p[2]||!ims(p[2])||!p[6]||!p[7]||!same(p[6],"IPV4V6")||
-    !same(p[7],"IPV4V6")||firmware(b)<0)return 3;
+    !same(p[7],"IPV4V6"))return 3;
+ int version=firmware(b);
+ if(version<0)return 3;
  struct session*s=session(b);
  // Don't put the Android IMS handler behind a native bind or teardown.
  if(!try_lock(s))return 3;
- int rc=provision(b,params);
+ int rc=provision(b,params,version);
  unlock(s);
  return rc;
 }
 int typed(uptr b,void*h,u8*req,u8*resp){
  if(U32(req)||!req[0x50]||!ims(req+0x51)||!req[0x38]||U32(req+0x3c)!=3||
-    !req[0x7fc]||req[0x7fd]!=1||firmware(b)!=1)return 0;
+    !req[0x7fc]||req[0x7fd]!=1)return 0;
  struct tx t;
  if(!start(&t,b,session(b),2000)||h!=t.h)return 0;
  long dir=claim();
@@ -232,7 +235,8 @@ int typed(uptr b,void*h,u8*req,u8*resp){
  int ok=0, retain=0;
  // Serialize the actual send, not an earlier snapshot. A concurrent caller
  // may have completed CREATE between our first inventory and reservation.
- if(!confirmed(&t)||inventory(&t,seen,&index)!=ABSENT)goto out;
+ // The private builder inherits the confirmed handle under the same lock.
+ if(inventory(&t,seen,&index)!=ABSENT)goto out;
  req[0x3dc]=1;req[0x3dd]=1; /* Class 1, TLV 0x31 */
  req[0x29c]=1;req[0x29d]=1; /* P-CSCF via PCO, TLV 0x1f */
  req[0x412]=0;req[0x418]=0;req[0xc18]=0; /* R5: 0x41/0x42/0xdd */

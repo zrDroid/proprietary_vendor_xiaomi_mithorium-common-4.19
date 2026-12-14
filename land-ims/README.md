@@ -7,12 +7,12 @@ Run `python3 patch.py STOCK_QDP STOCK_RIL STOCK_IDL STOCK_CCI QDP_OUT RIL_OUT`.
 Only QDP_OUT is new; RIL_OUT must match the installed RIL, SHA-256
 ef092c5b971b6e4d1896b37dc7a16e7d3aa34b19aebbd4f6adc2a5d37e2ce686.
 The QDP output SHA-256 is
-c80f42e8bca47779c764e0becba4ae3284268f86c95d1d0010858bdcc1e00d1f.
+baaf2dfe1c72162c63edc10ccf860f0735f0d16d043f3522cfd199f04a9cf6aa.
 
 ## Runtime scope
 After the original qdp_set_subscription succeeds, keep its result unchanged.
-For either native primary or secondary WDS binding, query that same handle and
-use the existing typed IMS profile inventory and PCO-only MODIFY. Reject
+For either native primary or secondary WDS binding, trust the successful
+native BIND on that same client and use the existing typed IMS profile inventory and PCO-only MODIFY. Reject
 incomplete/ambiguous inventories; identify the real 3GPP profile by index,
 APN ims, class 1, IPv4v6 and enabled state. Do not write a correct PCO flag.
 No early CREATE. No physical SIM index, Android SIM-state string, DDS change,
@@ -20,7 +20,9 @@ or forced reattach. A successful native WDS bind establishes routing, not that
 the card is active or that the modem exposes disjoint profile databases.
 Do not assume profile indices differ between subscriptions. Existing CREATE
 reservation remains shared across RIL processes and guards ambiguous writes.
-Keep the same V053-only CREATE checks and R5 optional-field handling. An
+The late path confirms the cached binding once and carries it through the
+private CREATE builder under the same lock. Keep V053-only CREATE and the R5
+optional-field handling. An
 unpublished Android baseband property is not used as a readiness gate for the
 standard existing-profile PCO MODIFY; an explicitly unsupported version skips
 the custom path. The late Android SET_DATA_PROFILE path remains the fallback.
