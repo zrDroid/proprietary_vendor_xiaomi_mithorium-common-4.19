@@ -35,6 +35,9 @@ class VM:
   self.pid=77;self.scope=1;self.events=[];self.files={};self.spent=False
   self.deadline=False;self.firmware=True;self.fsync=True;self.apn3="ims";self.failread=False;self.create_error=0
   self.profiles={1:(b"",0),2:(b"internet",0)};self.calls=[];self.ret=None
+  self.pco_values={};self.race=False;self.post_rejection_scan_fails=False
+  self.reject_seen=False;self.readback_fails=False;self.created=False
+  self.modify_reject=False;self.modify_timeout=False
   self.uid=5
   self.callbacks={0x25c50:self.qmi,0x25bb0:self.prop}
   dyn=f.get_section_by_name(".dynsym")
@@ -78,7 +81,13 @@ class VM:
     if self.spent:return self.rv(-17)
     assert c&128
     self.spent=True
+    if self.race:self.profiles[9]=(b"ims",1)
    self.uid+=1;self.files[self.uid]=path;return self.rv(self.uid)
+  if nr==35:
+   assert self.readstr(b)==b"land-v053-ims-create.claim"
+   assert self.spent
+   self.spent=False
+   return self.rv(0)
   if nr==57:return self.rv(0)
   if nr==82:return self.rv(0 if self.fsync else -5)
   raise AssertionError(("unknown syscall",nr,n))
@@ -93,6 +102,7 @@ class VM:
   if m==0x2a:
    assert (reqn,respn)==(184,14300)
    assert u.mem_read(req,5)==b"\1\0\0\0\0"
+   if self.reject_seen and self.post_rejection_scan_fails:return -2
    u.mem_write(resp+8,p32(len(self.profiles)))
    for i,e in enumerate(self.profiles):
     u.mem_write(resp+12+56*i,p32(0)+bytes([e]))
@@ -100,14 +110,26 @@ class VM:
   if m==0x2b:
    assert (reqn,respn)==(8,3136)
    idx=u.mem_read(req+4,1)[0]
-   if self.failread:
+   if self.failread or (self.created and self.readback_fails and idx==7):
     u.mem_write(resp,p32(1)+p32(81));return 0
    apn,klass=self.profiles[idx]
    u.mem_write(resp+0x54,b"\1"+apn+b"\0")
    u.mem_write(resp+0x3e0,bytes([1,klass]))
-   u.mem_write(resp+0x2a0,b"\1\1")
+   flag=self.pco_values.get(idx,1)
+   if flag is not None:u.mem_write(resp+0x2a0,bytes([1,flag]))
    u.mem_write(resp+0x3c,b"\1");u.mem_write(resp+0x40,p32(3))
    u.mem_write(resp+0x3d8,b"\1\0");return 0
+  if m==0x28:
+   assert (reqn,respn)==(3120,16)
+   idx=u.mem_read(req+4,1)[0]
+   assert idx in self.profiles and self.profiles[idx]==(b"ims",1)
+   expected=bytearray(3120)
+   expected[4]=idx;expected[0x2a0:0x2a2]=b"\1\1"
+   assert u.mem_read(req,reqn)==expected
+   if self.modify_reject:
+    u.mem_write(resp,p32(1)+p32(30));return 0
+   self.pco_values[idx]=1
+   return -2 if self.modify_timeout else 0
   if m==0x27:
    assert (reqn,respn)==(3120,24) and self.spent
    assert u.mem_read(req+0x3dc,2)==b"\1\1"
@@ -116,10 +138,11 @@ class VM:
    assert u.mem_read(req+0x29c,2)==b"\1\1"
    assert all(u.mem_read(req+i,1)==b"\0" for i in (0x412,0x418,0xc18))
    if self.create_error:
+    self.reject_seen=True
     u.mem_write(resp,p32(1)+p32(self.create_error))
     u.mem_write(resp+0x10,b"\1");u.mem_write(resp+0x14,p32(1005))
     return 0
-   self.profiles[7]=(self.apn3.encode(),1)
+   self.profiles[7]=(self.apn3.encode(),1);self.created=True
    if self.deadline:return -2
    u.mem_write(resp+0xc,b"\7");return 0
   raise AssertionError(("unexpected QMI",m))
@@ -150,7 +173,7 @@ class VM:
 class Test(unittest.TestCase):
  def test_create_and_keep(self):
   v=VM();self.assertEqual(v.run(),2);self.assertEqual(v.calls.count(0x27),1)
-  self.assertEqual(v.run(),2);self.assertEqual(v.calls.count(0x27),1)
+  self.assertEqual(v.run(),2);self.assertEqual(v.calls.count(0x27),1);self.assertFalse(v.spent)
  def test_scope_and_non_ims(self):
   v=VM();self.assertEqual(v.run(b"internet",selector=8),0);self.assertFalse(v.calls)
   v.scope=0;self.assertEqual(v.run(),3);self.assertEqual(v.calls,[0xb0])
@@ -167,6 +190,33 @@ class Test(unittest.TestCase):
   del v.profiles[7];self.assertEqual(v.run(),3);self.assertEqual(v.calls.count(0x27),1)
   v=VM();v.fsync=False;self.assertEqual(v.run(),3);self.assertNotIn(0x27,v.calls)
  def test_failure_real_and_readback_mismatch(self):
-  v=VM();v.create_error=82;self.assertEqual(v.run(),3)
+  v=VM();v.create_error=30;self.assertEqual(v.run(),3);self.assertFalse(v.spent)
+  v.create_error=0;self.assertEqual(v.run(),2);self.assertEqual(v.calls.count(0x27),2)
   v=VM();v.apn3="wrong";self.assertEqual(v.run(),3);self.assertEqual(v.calls.count(0x27),1)
+ def test_existing_off_modify_only_actual_index_then_no_write(self):
+  v=VM();v.profiles[19]=(b"ims",1);v.pco_values[19]=0
+  self.assertEqual(v.run(),2);self.assertEqual(v.pco_values[19],1)
+  self.assertEqual(v.calls.count(0x28),1);self.assertNotIn(0x27,v.calls);self.assertFalse(v.spent)
+  self.assertEqual(v.run(),2);self.assertEqual(v.calls.count(0x28),1)
+ def test_implicit_off_and_lost_modify_reply(self):
+  v=VM();v.profiles[19]=(b"ims",1);v.pco_values[19]=None;v.modify_timeout=True
+  self.assertEqual(v.run(),2);self.assertEqual(v.calls.count(0x28),1)
+ def test_modify_rejected_and_ambiguous_value(self):
+  v=VM();v.profiles[19]=(b"ims",1);v.pco_values[19]=0;v.modify_reject=True
+  self.assertEqual(v.run(),3);self.assertEqual(v.pco_values[19],0)
+  v.pco_values[19]=2
+  self.assertEqual(v.run(),3);self.assertEqual(v.calls.count(0x28),1)
+ def test_fresh_scan_with_claim_no_duplicate(self):
+  v=VM();v.race=True
+  self.assertEqual(v.run(),3);self.assertNotIn(0x27,v.calls);self.assertFalse(v.spent)
+  self.assertEqual(v.run(),2);self.assertNotIn(0x27,v.calls)
+ def test_uncertain_inventory_keeps_claim(self):
+  v=VM();v.create_error=30;v.post_rejection_scan_fails=True
+  self.assertEqual(v.run(),3);self.assertTrue(v.spent)
+  v.post_rejection_scan_fails=False;self.assertEqual(v.run(),3)
+  self.assertEqual(v.calls.count(0x27),1)
+ def test_positive_create_unreadable_retains_then_reuses(self):
+  v=VM();v.readback_fails=True;self.assertEqual(v.run(),3)
+  self.assertTrue(v.spent);v.readback_fails=False
+  self.assertEqual(v.run(),2);self.assertEqual(v.calls.count(0x27),1)
 if __name__=="__main__":unittest.main()

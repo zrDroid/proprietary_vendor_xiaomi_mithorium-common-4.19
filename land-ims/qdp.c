@@ -33,9 +33,12 @@ static int live(uptr b) {
  return 0;
 }
 static void *client(uptr b){return **(void***)(b+0x2a5c8);}
-static int q(uptr b,void *h,u32 msg,u8 *req,u32 reqn,u8 *r,u32 rn) {
+static int send(uptr b,void *h,u32 msg,u8 *req,u32 reqn,u8 *r,u32 rn) {
  for(u32 i=0;i<rn;++i)r[i]=0;
- return !((Send)(b+0x25c50))(h,msg,req,reqn,r,rn,10000)&&!U32(r)&&!U32(r+4);
+ return ((Send)(b+0x25c50))(h,msg,req,reqn,r,rn,10000);
+}
+static int q(uptr b,void *h,u32 msg,u8 *req,u32 reqn,u8 *r,u32 rn) {
+ return !send(b,h,msg,req,reqn,r,rn)&&!U32(r)&&!U32(r+4);
 }
 static int primary(uptr b,void*h) {
  _Alignas(8) u8 r[16];
@@ -45,55 +48,118 @@ static int good(u8*r) {
  return r[0x54]&&ims(r+0x55)&&r[0x3e0]&&r[0x3e1]==1&&r[0x3c]&&U32(r+0x40)==3
   &&r[0x3d8]&&!r[0x3d9];
 }
-static int claim(void) {
- // Existing radio data directory; atomically reserve before a persistent send.
- // No automatic resend/cleanup after a result which could have been committed.
+enum { CONFLICT=-1, ABSENT, READY, NEEDS_PCO };
+static int pco(u8 *r) {
+ if(!good(r))return CONFLICT;
+ if(!r[0x2a0]||r[0x2a1]==0)return NEEDS_PCO; /* 3GPP IDL default: off */
+ return r[0x2a1]==1?READY:CONFLICT;
+}
+static int settings(uptr b,void *h,u8 index,u8 *response) {
+ _Alignas(8) u8 request[8]={0,0,0,0,index}; /* 3GPP + modem index */
+ return h==client(b)&&q(b,h,0x2b,request,sizeof(request),response,3136)&&h==client(b);
+}
+static int inventory(uptr b,void*h,u8 *seen,u8 *index) {
+ _Alignas(8) u8 response[14300];
+ _Alignas(8) u8 request[184]={1}; /* 3GPP type valid */
+ for(u32 i=0;i<256;++i)seen[i]=0;
+ if(!primary(b,h)||!q(b,h,0x2a,request,sizeof(request),response,sizeof(response)))return CONFLICT;
+ u32 count=U32(response+8);
+ if(count>16)return CONFLICT;
+ for(u32 i=0;i<count;++i){
+  u8 *v=response+12+56*i;
+  if(U32(v)||seen[v[4]])return CONFLICT;
+  seen[v[4]]=1;
+ }
+ u32 matches=0,classes=0;
+ int state=CONFLICT;
+ for(u32 i=0;i<256;++i)if(seen[i]){
+  if(!settings(b,h,(u8)i,response)||!response[0x3e0])return CONFLICT;
+  if(response[0x54]&&ims(response+0x55)){++matches;*index=(u8)i;state=pco(response);}
+  if(response[0x3e1]==1)++classes;
+ }
+ if(!matches&&!classes)return ABSENT;
+ return matches==1&&classes==1?state:CONFLICT;
+}
+static int repair_pco(uptr b,void*h,u8 index) {
+ _Alignas(8) u8 response[3136];
+ // Same client, same identifier and exact profile again before any write.
+ if(!live(b)||!primary(b,h)||!settings(b,h,index,response))return 0;
+ int state=pco(response);
+ if(state!=NEEDS_PCO)return state==READY;
+ _Alignas(8) u8 req[3120]; /* pinned typed MODIFY request (0x0028) */
+ _Alignas(8) u8 result[16];
+ for(u32 i=0;i<sizeof(req);++i)((volatile u8*)req)[i]=0;
+ req[4]=index;                /* TLV 0x01: type=3GPP, actual existing index */
+ req[0x2a0]=1;req[0x2a1]=1;   /* TLV 0x1f only; no other optional TLVs */
+ if(h!=client(b))return 0;
+ // Same idempotent flag: don't resend on a lost response. Read true state once.
+ (void)send(b,h,0x28,req,sizeof(req),result,sizeof(result));
+ return settings(b,h,index,response)&&pco(response)==READY;
+}
+#define PENDING "land-v053-ims-create.claim"
+static void clear_pending(long dir) {
+ // Only the owner of the CREATE reservation removes it.
+ if(!sys(35,dir,(long)PENDING,0,0))sys(82,dir,0,0,0); // unlinkat, fsync
+}
+static long claim(void) {
  const long flags=524288|32768; // O_CLOEXEC | O_NOFOLLOW
  long dir=sys(56,-100,(long)DIR,16384|flags,0);
- if(dir<0)return 0;
- long fd=sys(56,dir,(long)"land-v053-ims-create.claim",1|64|128|flags,0600);
- int ok=fd>=0&&!sys(82,fd,0,0,0)&&!sys(82,dir,0,0,0);
- if(fd>=0)sys(57,fd,0,0,0);
+ if(dir<0)return -1;
+ long fd=sys(56,dir,(long)PENDING,1|64|128|flags,0600);
+ if(fd>=0){
+  int durable=!sys(82,fd,0,0,0)&&!sys(82,dir,0,0,0);
+  sys(57,fd,0,0,0);
+  if(durable)return dir;
+  clear_pending(dir); // No CREATE was sent.
+ }
  sys(57,dir,0,0,0);
- return ok;
+ return -1;
 }
 int scoped(uptr b,void *params,const u8 **p,u32 selector,u32 cls){
  if(selector!=0x4c41)return 0;
  if(cls!=1||!p||!p[2]||!ims(p[2])||!p[6]||!p[7]||!same(p[6],"IPV4V6")||
     !same(p[7],"IPV4V6")||!live(b))return 3;
- _Alignas(8) u8 response[14300];
- _Alignas(8) u8 request[184]={1}; /* 3GPP type valid */
- u8 seen[256]={0};
- u32 index=~0U,pdn=~0U;
+ u8 seen[256], index=0;
  void *h=client(b);
- if(!primary(b,h)||!q(b,h,0x2a,request,sizeof(request),response,sizeof(response)))return 3;
- u32 count=U32(response+8);
- if(count>16)return 3;
- for(u32 i=0;i<count;++i){
-  u8 *v=response+12+56*i;
-  if(U32(v)||seen[v[4]])return 3;
-  seen[v[4]]=1;
+ switch(inventory(b,h,seen,&index)){
+  case READY:return 2;            /* correct existing profile: no writes */
+  case NEEDS_PCO:return repair_pco(b,h,index)?2:3;
+  case ABSENT:break;
+  default:return 3;
  }
- u32 matches=0,exact=0,classes=0;
- for(u32 i=0;i<256;++i)if(seen[i]){
-  request[0]=0;request[4]=(u8)i;
-  if(h!=client(b)||!q(b,h,0x2b,request,8,response,3136))return 3;
-  if(!response[0x3e0])return 3;
-  if(response[0x54]&&ims(response+0x55)){++matches;if(good(response))++exact;}
-  if(response[0x3e1]==1)++classes;
- }
- if(matches||classes)return matches==1&&exact==1&&classes==1?2:3;
- // Force the regular 3GPP QDP builder, not a raw WDS encoder.
- if(!primary(b,h)||new_builder(params,&index,&pdn,1,2)!=1)return 3;
- if(index>255||seen[index]||h!=client(b))return 3;
- request[0]=0;request[4]=(u8)index;
- return q(b,h,0x2b,request,8,response,3136)&&good(response)&&response[0x2a0]&&response[0x2a1]==1?2:3;
+ // Only this native builder path can reach the CREATE veneer below.
+ u32 created=~0U,pdn=~0U;
+ return new_builder(params,&created,&pdn,1,2)==1?2:3;
 }
 int typed(uptr b,void*h,u8*req,u8*resp){
  if(U32(req)||!req[0x50]||!ims(req+0x51)||!req[0x38]||U32(req+0x3c)!=3||
-    !req[0x7fc]||req[0x7fd]!=1||!live(b)||!primary(b,h)||!claim()||h!=client(b))return 0;
+    !req[0x7fc]||req[0x7fd]!=1||!live(b)||!primary(b,h))return 0;
+ long dir=claim();
+ if(dir<0)return 0;
+ u8 seen[256], index=0;
+ int ok=0, retain=0;
+ // Serialize the actual send, not an earlier snapshot. A concurrent caller
+ // may have completed CREATE between our first inventory and reservation.
+ if(inventory(b,h,seen,&index)!=ABSENT||!live(b)||!primary(b,h))goto out;
  req[0x3dc]=1;req[0x3dd]=1; /* Class 1, TLV 0x31 */
  req[0x29c]=1;req[0x29d]=1; /* P-CSCF via PCO, TLV 0x1f */
  req[0x412]=0;req[0x418]=0;req[0xc18]=0; /* R5: 0x41/0x42/0xdd */
- return q(b,h,0x27,req,3120,resp,24)&&!U32(resp+8);
+ retain=1; /* Crash, transport error or incomplete readback: don't duplicate a possible CREATE. */
+ int rc=send(b,h,0x27,req,3120,resp,24);
+ if(rc)goto out;
+ if(U32(resp)==1&&U32(resp+4)){
+  // Completed rejection + complete fresh inventory: no IMS profile was left.
+  if(inventory(b,h,seen,&index)==ABSENT)retain=0;
+  goto out;
+ }
+ if(U32(resp)||U32(resp+4)||U32(resp+8)||seen[resp[0xc]])goto out;
+ _Alignas(8) u8 response[3136];
+ if(settings(b,h,resp[0xc],response)&&pco(response)==READY){
+  ok=1;
+  retain=0;
+ }
+out:
+ if(!retain)clear_pending(dir);
+ sys(57,dir,0,0,0);
+ return ok;
 }
